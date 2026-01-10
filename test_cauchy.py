@@ -25,6 +25,9 @@ SYNTHETIC_DIR = os.path.join(DATA_PATH, 'synthetic')
 LAT_CBR = -35.3079
 LON_CBR = 149.124
 
+# Physics Constants
+SOLAR_CONSTANT = 1361.0
+
 # Device configuration
 if torch.cuda.is_available():
     DEVICE = torch.device("cuda")
@@ -58,7 +61,6 @@ class SolarLunarDataManager:
         os.makedirs(os.path.join(self.data_path, 'synthetic'), exist_ok=True)
 
         # Load JPL ephemeris DE421 (1900-2050). 
-        # Downloads on first run, uses cache subsequently.
         print("Loading planetary ephemeris data...")
         self.ts = load.timescale()
         self.planets = load('de421.bsp')
@@ -89,19 +91,19 @@ class SolarLunarDataManager:
         return torch.stack([x, y, z], dim=-1)
 
     @staticmethod
-    def get_length_of_day(lat_solar, lat_observer):
+    def get_length_of_day(lat_solar_rad, lat_observer_rad):
         """
         Calculates the length of day (hour angle) based on observer and solar latitude.
         
         Args:
-            lat_solar (Tensor): Latitude of the sun (radians).
-            lat_observer (Tensor): Latitude of the observer (radians).
+            lat_solar_rad (Tensor): Latitude of the sun (radians).
+            lat_observer_rad (Tensor): Latitude of the observer (radians).
             
         Returns:
             Tensor: Hours of daylight (approximate).
         """
-        # Clamp input to acos to range [-1, 1] to prevent NaNs due to floating point errors
-        tan_product = -torch.tan(lat_observer) * torch.tan(lat_solar)
+        # Clamp input to acos to range [-1, 1] to prevent NaNs
+        tan_product = -torch.tan(lat_observer_rad) * torch.tan(lat_solar_rad)
         clamped_val = torch.clamp(tan_product, -1, 1)
         return 24 / math.pi * torch.acos(clamped_val)
 
@@ -109,8 +111,14 @@ class SolarLunarDataManager:
     def calculate_solar_irradiance(lat_sun_deg, lon_sun_deg, lat_obs_deg, lon_obs_deg, solar_constant=1361.0):
         """
         Calculates extraterrestrial solar irradiance (W/m^2).
+        
+        Args:
+            lat_sun_deg, etc. (Tensor or array): Coordinates in degrees.
+            
+        Returns:
+            Tensor: Irradiance in W/m^2.
         """
-        # Convert to tensors and radians
+        # Convert inputs to tensors and radians
         lat_sun_rad = torch.deg2rad(torch.tensor(lat_sun_deg, dtype=torch.float32))
         lon_sun_rad = torch.deg2rad(torch.tensor(lon_sun_deg, dtype=torch.float32))
         lat_obs_rad = torch.deg2rad(torch.tensor(lat_obs_deg, dtype=torch.float32))
@@ -123,16 +131,13 @@ class SolarLunarDataManager:
             torch.cos(lon_obs_rad - lon_sun_rad)
         )
 
-        # Max(0, cos) handles night time (negative cosine)
+        # Irradiance is zero if the sun is below the horizon (cos < 0)
         irradiance = torch.maximum(torch.tensor(0.0), cos_zenith_angle) * solar_constant
         return irradiance
 
     def generate_ephemerides(self, start_year, end_year, years_interval=1):
         """
         Generates a DataFrame of Sun and Moon subpoints for a range of years.
-        
-        Returns:
-            pd.DataFrame: Contains timestamp, sun lat/lon, moon lat/lon.
         """
         utc_datetimes = []
         years = range(start_year, end_year, years_interval)
@@ -142,7 +147,6 @@ class SolarLunarDataManager:
 
         print(f"Generating timestamps for years: {list(years)}")
         
-        # 1. Create list of timestamps
         for yr in years:
             for mnth in months:
                 days_in_month = self.get_days_in_month(yr, mnth)
@@ -153,13 +157,9 @@ class SolarLunarDataManager:
                                 datetime.datetime(yr, mnth, day, hr, min_val, 0, tzinfo=datetime.timezone.utc)
                             )
         
-        # 2. Calculate positions
         ephemerides = []
         print(f"Calculating positions for {len(utc_datetimes)} timestamps...")
         
-        # Note: In production, batching this loop might be faster, 
-        # but Skyfield is generally efficient with time arrays if refactored.
-        # Keeping loop for now to match original logic structure.
         for utc_dt in utc_datetimes:
             t = self.ts.from_datetime(utc_dt)
             
@@ -182,13 +182,11 @@ class SolarLunarDataManager:
         return pd.DataFrame(ephemerides)
 
     def save_to_parquet(self, df, filename='ephemerides_15min.parquet'):
-        """Saves DataFrame to Parquet format."""
         full_path = os.path.join(self.data_path, 'synthetic', filename)
         df.to_parquet(full_path)
         print(f"Data saved to {full_path}")
 
     def load_from_parquet(self, filename='ephemerides_15min.parquet'):
-        """Loads DataFrame from Parquet format."""
         full_path = os.path.join(self.data_path, 'synthetic', filename)
         if not os.path.exists(full_path):
             raise FileNotFoundError(f"File not found: {full_path}")
@@ -203,7 +201,6 @@ class SolarLunarDataManager:
 class TunableCauchyActivation(nn.Module):
     """
     A tunable Cauchy activation function (arXiv:2409.19221).
-    f(x) = (lambda1 * x) / (x^2 + d^2) + lambda2 / (x^2 + d^2)
     """
     def __init__(self, initial_lambda1=1.0, initial_lambda2=0.0, initial_d=1.0):
         super(TunableCauchyActivation, self).__init__()
@@ -212,40 +209,41 @@ class TunableCauchyActivation(nn.Module):
         self.d_param = nn.Parameter(torch.tensor(initial_d, dtype=torch.float32))
         
     def forward(self, x):
-        # Add epsilon for numerical stability to prevent division by zero
         d_squared = self.d_param**2 + 1e-7 
-        
         term1 = self.lambda1 * x / (x**2 + d_squared)
         term2 = self.lambda2 / (x**2 + d_squared)
-        
         return term1 + term2
 
 
-class SimpleXNet(nn.Module):
+class MultitaskXNet(nn.Module):
     """
-    Simple MLP using Tunable Cauchy Activation (or ReLU based on flags).
+    Multitask MLP that predicts two targets simultaneously:
+    1. Day Length
+    2. Solar Irradiance
     """
-    def __init__(self, input_dim=9):
-        super(SimpleXNet, self).__init__()
-        self.linear1 = nn.Linear(input_dim, 20)
+    def __init__(self, input_dim=9, output_dim=2):
+        super(MultitaskXNet, self).__init__()
         
-        # Toggle between activations here
-        # self.activation1 = TunableCauchyActivation() 
-        self.activation1 = nn.ReLU()
+        # Shared Layers
+        self.linear1 = nn.Linear(input_dim, 20)
+        self.activation1 = nn.ReLU() # Swappable with TunableCauchyActivation
         
         self.linear2 = nn.Linear(20, 20)
-        self.activation2 = TunableCauchyActivation() # Example of mixed activation usage
+        self.activation2 = TunableCauchyActivation() 
         
-        self.linear3 = nn.Linear(20, 1)
+        # Output Layer: Now outputs 'output_dim' values (default 2)
+        self.head = nn.Linear(20, output_dim)
 
     def forward(self, x):
         x = self.linear1(x)
         x = self.activation1(x)
-        # Optional intermediate layers
+        
+        # Optional deeper layer
         # x = self.linear2(x)
         # x = self.activation2(x)
-        x = self.linear3(x)
-        return x
+        
+        out = self.head(x)
+        return out
 
 
 # ==============================================================================
@@ -253,18 +251,13 @@ class SimpleXNet(nn.Module):
 # ==============================================================================
 
 def train_loop(dataloader, model, loss_fn, optimizer):
-    """
-    Standard PyTorch training loop for one epoch.
-    """
     size = len(dataloader.dataset)
-    model.train() # Set model to training mode
+    model.train()
     
     for batch, (X, y) in enumerate(dataloader):
-        # Compute prediction and loss
         pred = model(X)
         loss = loss_fn(pred, y)
 
-        # Backpropagation
         loss.backward()
         optimizer.step()
         optimizer.zero_grad()
@@ -272,23 +265,6 @@ def train_loop(dataloader, model, loss_fn, optimizer):
         if batch % 100 == 0:
             loss_val, current = loss.item(), batch * len(X)
             print(f"loss: {loss_val:>7f}  [{current:>5d}/{size:>5d}]")
-
-
-def test_loop(dataloader, model, loss_fn):
-    """
-    Standard PyTorch evaluation loop.
-    """
-    model.eval() # Set model to eval mode
-    num_batches = len(dataloader)
-    test_loss = 0
-
-    with torch.no_grad():
-        for X, y in dataloader:
-            pred = model(X)
-            test_loss += loss_fn(pred, y).item()
-            
-    test_loss /= num_batches
-    print(f"Test Error: \n Avg loss: {test_loss:>8f} \n")
 
 
 # ==============================================================================
@@ -319,51 +295,68 @@ if __name__ == "__main__":
     print(df_solar_lunar.head())
 
     # ---------------------------------------------------------
-    # 2. Feature Engineering & Tensor Preparation
+    # 2. Feature Engineering & Target Generation
     # ---------------------------------------------------------
     
-    # A. Calculate Target: Length of Day (Hour Angle)
-    # Convert degrees to radians for math
-    sun_lat_rad = torch.deg2rad(torch.tensor(df_solar_lunar["sun.latitude"].values, dtype=torch.float32))
-    obs_lat_rad = torch.deg2rad(torch.tensor(df_solar_lunar["obs.latitude"].values, dtype=torch.float32))
-
-    tensor_day_length = data_mgr.get_length_of_day(sun_lat_rad, obs_lat_rad)
-    tensor_day_length = tensor_day_length.unsqueeze(dim=1) # Shape (N, 1)
-
-    print(f"\nDay Length Stats:")
-    print(f"Shortest: {torch.min(tensor_day_length):.4f} hrs")
-    print(f"Longest:  {torch.max(tensor_day_length):.4f} hrs")
-    print(f"Average:  {torch.mean(tensor_day_length):.4f} hrs")
-
-    # B. Calculate Input Features: Unit Vectors
-    # Sun Unit Vector
+    # --- A. Prepare Inputs (3D Unit Vectors) ---
     tensor_solar = data_mgr.latlon_to_unit_vector(
         torch.deg2rad(torch.tensor(df_solar_lunar['sun.latitude'].values, dtype=torch.float32)), 
         torch.deg2rad(torch.tensor(df_solar_lunar['sun.longitude'].values, dtype=torch.float32))
     )
-
-    # Moon Unit Vector
     tensor_lunar = data_mgr.latlon_to_unit_vector(
         torch.deg2rad(torch.tensor(df_solar_lunar['moon.latitude'].values, dtype=torch.float32)), 
         torch.deg2rad(torch.tensor(df_solar_lunar['moon.longitude'].values, dtype=torch.float32))
     )
-
-    # Observer Unit Vector
     tensor_observer = data_mgr.latlon_to_unit_vector(
         torch.deg2rad(torch.tensor(df_solar_lunar['obs.latitude'].values, dtype=torch.float32)), 
         torch.deg2rad(torch.tensor(df_solar_lunar['obs.longitude'].values, dtype=torch.float32))
     )
-
-    # Concatenate inputs: Shape (N, 9) -> [Sun_x, Sun_y, Sun_z, Moon_x, ...]
+    
+    # Input Shape: (N, 9)
     input_tensor = torch.cat([tensor_solar, tensor_lunar, tensor_observer], dim=1)
 
-    print(f"\nInput Tensor Shape: {input_tensor.shape}")
+    # --- B. Prepare Targets (Day Length & Irradiance) ---
+    
+    # Target 1: Day Length
+    sun_lat_rad = torch.deg2rad(torch.tensor(df_solar_lunar["sun.latitude"].values, dtype=torch.float32))
+    obs_lat_rad = torch.deg2rad(torch.tensor(df_solar_lunar["obs.latitude"].values, dtype=torch.float32))
+    
+    tensor_day_length = data_mgr.get_length_of_day(sun_lat_rad, obs_lat_rad)
+    tensor_day_length = tensor_day_length.unsqueeze(dim=1) # Shape (N, 1)
+
+    # Target 2: Solar Irradiance
+    tensor_irradiance = data_mgr.calculate_solar_irradiance(
+        lat_sun_deg=df_solar_lunar["sun.latitude"].values,
+        lon_sun_deg=df_solar_lunar["sun.longitude"].values,
+        lat_obs_deg=df_solar_lunar["obs.latitude"].values,
+        lon_obs_deg=df_solar_lunar["obs.longitude"].values
+    )
+    tensor_irradiance = tensor_irradiance.unsqueeze(dim=1) # Shape (N, 1)
+
+    # --- C. Scaling Targets ---
+    # Neural Networks struggle when one target is ~1000 (Irradiance) and the other is ~10 (Hours).
+    # We normalize them to roughly [0, 1].
+    
+    # Scaling factors
+    SCALE_DAY_LENGTH = 24.0
+    SCALE_IRRADIANCE = SOLAR_CONSTANT
+
+    target_day_norm = tensor_day_length / SCALE_DAY_LENGTH
+    target_irr_norm = tensor_irradiance / SCALE_IRRADIANCE
+
+    # Stack Targets: Shape (N, 2) -> [DayLength_Norm, Irradiance_Norm]
+    target_tensor = torch.cat([target_day_norm, target_irr_norm], dim=1)
+    
+    print(f"\nTarget Tensor Shape: {target_tensor.shape}")
+    print(f"Target 1 (Day Length) normalized range: {target_day_norm.min():.2f} - {target_day_norm.max():.2f}")
+    print(f"Target 2 (Irradiance) normalized range: {target_irr_norm.min():.2f} - {target_irr_norm.max():.2f}")
 
     # ---------------------------------------------------------
-    # 3. Model Setup
+    # 3. Model Setup (Multitask)
     # ---------------------------------------------------------
     
-    model = SimpleXNet(input_dim=9)
+    # Output dim is now 2
+    model = MultitaskXNet(input_dim=9, output_dim=2)
     model.to(DEVICE)
 
     print("\nModel Architecture:")
@@ -379,9 +372,9 @@ if __name__ == "__main__":
 
     # Move data to GPU if available
     input_tensor = input_tensor.to(DEVICE)
-    tensor_day_length = tensor_day_length.to(DEVICE)
+    target_tensor = target_tensor.to(DEVICE)
 
-    dataset = TensorDataset(input_tensor, tensor_day_length)
+    dataset = TensorDataset(input_tensor, target_tensor)
     train_dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
 
     loss_fn = nn.MSELoss()
@@ -395,22 +388,31 @@ if __name__ == "__main__":
     print("Training Done!")
 
     # ---------------------------------------------------------
-    # 5. Prediction & Saving Results
+    # 5. Prediction & Denormalization
     # ---------------------------------------------------------
     
     model.eval()
     with torch.no_grad():
-        tensor_preds = model(input_tensor)
+        # Shape (N, 2)
+        tensor_preds_norm = model(input_tensor)
 
-    # Convert back to CPU/Numpy for saving
-    numpy_preds = tensor_preds.cpu().numpy()
+    # Move to CPU
+    preds_norm = tensor_preds_norm.cpu().numpy()
+
+    # Create DataFrame
+    df_pred = pd.DataFrame(preds_norm, columns=['norm_day_length', 'norm_irradiance'])
+
+    # Denormalize
+    df_pred['pred_day_length_hours'] = df_pred['norm_day_length'] * SCALE_DAY_LENGTH
+    df_pred['pred_irradiance_wm2'] = df_pred['norm_irradiance'] * SCALE_IRRADIANCE
     
-    df_pred = pd.DataFrame(numpy_preds, columns=['pred_solar_hours'])
-    output_csv = os.path.join(DATA_PATH, "pred.csv")
+    # Add Ground Truth for comparison (optional, but helpful)
+    df_pred['actual_day_length_hours'] = tensor_day_length.cpu().numpy()
+    df_pred['actual_irradiance_wm2'] = tensor_irradiance.cpu().numpy()
+
+    output_csv = os.path.join(DATA_PATH, "multitask_preds.csv")
     df_pred.to_csv(output_csv)
 
-    print("\nPrediction Stats:")
-    print(f"Mean: {df_pred['pred_solar_hours'].mean():.4f}")
-    print(f"Min:  {df_pred['pred_solar_hours'].min():.4f}")
-    print(f"Max:  {df_pred['pred_solar_hours'].max():.4f}")
-    print(f"Saved predictions to: {output_csv}")
+    print("\nPrediction Stats (First 5 rows):")
+    print(df_pred[['pred_day_length_hours', 'pred_irradiance_wm2']].head())
+    print(f"\nSaved predictions to: {output_csv}")
